@@ -1,0 +1,151 @@
+# GitLab CI/CD Pipeline for Kubernetes Security Scanning
+
+stages:
+  - security-scan
+  - report
+  - notify
+
+variables:
+  PYTHON_VERSION: "3.10"
+  SCAN_OUTPUT_DIR: "security-reports"
+
+before_script:
+  - python --version
+  - pip install --upgrade pip
+
+k8s-security-scan:
+  stage: security-scan
+  image: python:${PYTHON_VERSION}
+  before_script:
+    - pip install k8s-security-scanner kubectl
+    - mkdir -p ~/.kube
+    - echo "$KUBECONFIG_CONTENT" | base64 -d > ~/.kube/config
+    - chmod 600 ~/.kube/config
+  script:
+    - mkdir -p ${SCAN_OUTPUT_DIR}
+
+    # Run comprehensive security scan
+    - |
+      k8s-security-scan scan \
+        --output ${SCAN_OUTPUT_DIR}/security-report.html \
+        --format html \
+        --verbose || SCAN_FAILED=true
+
+    # Generate JSON report
+    - |
+      k8s-security-scan scan \
+        --output ${SCAN_OUTPUT_DIR}/security-report.json \
+        --format json
+
+    # Generate CSV report
+    - |
+      k8s-security-scan scan \
+        --output ${SCAN_OUTPUT_DIR}/security-report.csv \
+        --format csv
+
+    # Copy remediation plan
+    - cp remediation-plan.md ${SCAN_OUTPUT_DIR}/
+
+    # Parse results
+    - |
+      python -c "
+      import json
+      import sys
+      with open('${SCAN_OUTPUT_DIR}/security-report.json') as f:
+          results = json.load(f)
+          summary = results['results']['summary']
+          print(f\"Critical: {summary.get('critical', 0)}\")
+          print(f\"High: {summary.get('high', 0)}\")
+          print(f\"Medium: {summary.get('medium', 0)}\")
+          print(f\"Low: {summary.get('low', 0)}\")
+          print(f\"Compliance Score: {summary.get('compliance_score', 0)}%\")
+
+          # Fail if critical or high issues found
+          if summary.get('critical', 0) > 0 or summary.get('high', 0) > 0:
+              sys.exit(1)
+      "
+
+  artifacts:
+    when: always
+    paths:
+      - ${SCAN_OUTPUT_DIR}/
+    reports:
+      junit: ${SCAN_OUTPUT_DIR}/security-report.xml
+    expire_in: 30 days
+
+  allow_failure: false
+
+  only:
+    - main
+    - develop
+    - merge_requests
+
+  tags:
+    - docker
+
+trivy-scan:
+  stage: security-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  script:
+    - trivy config . --format json --output ${SCAN_OUTPUT_DIR}/trivy-report.json
+    - trivy config . --format table
+  artifacts:
+    paths:
+      - ${SCAN_OUTPUT_DIR}/trivy-report.json
+    expire_in: 30 days
+  allow_failure: true
+
+generate-badge:
+  stage: report
+  image: python:${PYTHON_VERSION}
+  script:
+    - |
+      python -c "
+      import json
+      with open('${SCAN_OUTPUT_DIR}/security-report.json') as f:
+          results = json.load(f)
+          score = results['results']['summary'].get('compliance_score', 0)
+          color = 'red' if score < 50 else 'yellow' if score < 80 else 'green'
+          print(f'Compliance Score: {score}% - {color}')
+      "
+  dependencies:
+    - k8s-security-scan
+  only:
+    - main
+
+notify-slack:
+  stage: notify
+  image: curlimages/curl:latest
+  script:
+    - |
+      curl -X POST -H 'Content-type: application/json' \
+      --data "{
+        \"text\": \"Kubernetes Security Scan Completed\",
+        \"attachments\": [{
+          \"color\": \"danger\",
+          \"title\": \"Pipeline: ${CI_PIPELINE_ID}\",
+          \"title_link\": \"${CI_PIPELINE_URL}\",
+          \"text\": \"Security scan found issues. Check the report.\",
+          \"fields\": [{
+            \"title\": \"Branch\",
+            \"value\": \"${CI_COMMIT_BRANCH}\",
+            \"short\": true
+          }]
+        }]
+      }" \
+      ${SLACK_WEBHOOK_URL}
+  dependencies:
+    - k8s-security-scan
+  when: on_failure
+  only:
+    - main
+    - develop
+
+# Scheduled daily scan
+scheduled-security-scan:
+  extends: k8s-security-scan
+  only:
+    - schedules
+  allow_failure: true

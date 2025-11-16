@@ -1,0 +1,180 @@
+# Azure DevOps Pipeline for Kubernetes Security Scanning
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - '**/*.yaml'
+      - '**/*.yml'
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+schedules:
+  - cron: "0 2 * * *"  # Daily at 2 AM UTC
+    displayName: Daily security scan
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  pythonVersion: '3.10'
+  reportDirectory: '$(Build.ArtifactStagingDirectory)/security-reports'
+
+stages:
+  - stage: SecurityScan
+    displayName: 'Kubernetes Security Assessment'
+    jobs:
+      - job: K8sSecurityScan
+        displayName: 'Run K8s Security Scanner'
+        steps:
+          - task: UsePythonVersion@0
+            displayName: 'Use Python $(pythonVersion)'
+            inputs:
+              versionSpec: '$(pythonVersion)'
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install k8s-security-scanner
+            displayName: 'Install dependencies'
+
+          - task: KubectlInstaller@0
+            displayName: 'Install kubectl'
+            inputs:
+              kubectlVersion: 'latest'
+
+          - task: DownloadSecureFile@1
+            name: kubeconfig
+            displayName: 'Download kubeconfig'
+            inputs:
+              secureFile: 'kubeconfig'
+
+          - script: |
+              mkdir -p ~/.kube
+              cp $(kubeconfig.secureFilePath) ~/.kube/config
+              chmod 600 ~/.kube/config
+            displayName: 'Configure kubectl'
+
+          - script: |
+              mkdir -p $(reportDirectory)
+
+              # Run security scan
+              k8s-security-scan scan \
+                --output $(reportDirectory)/security-report.html \
+                --format html \
+                --verbose || echo "##vso[task.complete result=Failed;]Security issues found"
+
+              # Generate JSON report
+              k8s-security-scan scan \
+                --output $(reportDirectory)/security-report.json \
+                --format json
+
+              # Generate CSV report
+              k8s-security-scan scan \
+                --output $(reportDirectory)/security-report.csv \
+                --format csv
+
+              # Copy remediation plan
+              cp remediation-plan.md $(reportDirectory)/
+            displayName: 'Run security scan'
+            continueOnError: true
+
+          - script: |
+              python << 'EOF'
+              import json
+              import os
+
+              with open('$(reportDirectory)/security-report.json') as f:
+                  results = json.load(f)
+                  summary = results['results']['summary']
+
+                  # Set pipeline variables
+                  print(f"##vso[task.setvariable variable=criticalCount]{summary.get('critical', 0)}")
+                  print(f"##vso[task.setvariable variable=highCount]{summary.get('high', 0)}")
+                  print(f"##vso[task.setvariable variable=mediumCount]{summary.get('medium', 0)}")
+                  print(f"##vso[task.setvariable variable=lowCount]{summary.get('low', 0)}")
+                  print(f"##vso[task.setvariable variable=complianceScore]{summary.get('compliance_score', 0)}")
+
+                  # Print summary
+                  print(f"\nSecurity Scan Summary:")
+                  print(f"Critical: {summary.get('critical', 0)}")
+                  print(f"High: {summary.get('high', 0)}")
+                  print(f"Medium: {summary.get('medium', 0)}")
+                  print(f"Low: {summary.get('low', 0)}")
+                  print(f"Compliance Score: {summary.get('compliance_score', 0)}%")
+              EOF
+            displayName: 'Parse scan results'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish security reports'
+            inputs:
+              PathtoPublish: '$(reportDirectory)'
+              ArtifactName: 'security-reports'
+              publishLocation: 'Container'
+            condition: always()
+
+          - task: PublishTestResults@2
+            displayName: 'Publish test results'
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(reportDirectory)/*.xml'
+              failTaskOnFailedTests: true
+            condition: always()
+            continueOnError: true
+
+          - script: |
+              if [ $(criticalCount) -gt 0 ] || [ $(highCount) -gt 0 ]; then
+                echo "##vso[task.logissue type=error]Security scan failed: $(criticalCount) critical and $(highCount) high severity issues found!"
+                exit 1
+              else
+                echo "##vso[task.complete result=Succeeded;]No critical or high severity issues found"
+              fi
+            displayName: 'Quality gate'
+            condition: always()
+
+      - job: TrivyScan
+        displayName: 'Trivy Container Scan'
+        steps:
+          - task: Docker@2
+            displayName: 'Run Trivy scan'
+            inputs:
+              command: 'run'
+              arguments: |
+                --rm -v $(Build.SourcesDirectory):/src \
+                aquasec/trivy:latest config /src \
+                --format json --output /src/trivy-report.json
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Trivy report'
+            inputs:
+              PathtoPublish: 'trivy-report.json'
+              ArtifactName: 'trivy-reports'
+            condition: always()
+
+  - stage: Notification
+    displayName: 'Send Notifications'
+    dependsOn: SecurityScan
+    condition: always()
+    jobs:
+      - job: NotifyTeam
+        displayName: 'Notify team of results'
+        variables:
+          criticalCount: $[ stageDependencies.SecurityScan.K8sSecurityScan.outputs['ParseResults.criticalCount'] ]
+          highCount: $[ stageDependencies.SecurityScan.K8sSecurityScan.outputs['ParseResults.highCount'] ]
+        steps:
+          - script: |
+              echo "Sending notification..."
+              echo "Critical: $(criticalCount)"
+              echo "High: $(highCount)"
+              # Add your notification logic here (e.g., Teams, Slack, Email)
+            displayName: 'Send notification'

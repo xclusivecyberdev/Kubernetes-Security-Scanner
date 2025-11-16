@@ -1,0 +1,150 @@
+---
+# Example of an INSECURE Deployment (for testing the scanner)
+# DO NOT USE IN PRODUCTION!
+# This file intentionally contains security issues for demonstration
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: insecure-app
+  # Missing Pod Security Standards labels
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: insecure-app-sa
+  namespace: insecure-app
+# automountServiceAccountToken defaults to true (not secure)
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: insecure-config
+  namespace: insecure-app
+data:
+  # SECURITY ISSUE: Secrets in ConfigMap!
+  config.yaml: |
+    database:
+      password: "hardcoded-password-123"
+      api_key: "sk-1234567890abcdef"
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: overly-permissive-role
+rules:
+  # SECURITY ISSUE: Wildcard permissions
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["*"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: insecure-binding
+subjects:
+  - kind: ServiceAccount
+    name: insecure-app-sa
+    namespace: insecure-app
+roleRef:
+  kind: ClusterRole
+  name: overly-permissive-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# SECURITY ISSUE: No NetworkPolicies defined
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insecure-app
+  namespace: insecure-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: insecure-app
+  template:
+    metadata:
+      labels:
+        app: insecure-app
+    spec:
+      serviceAccountName: insecure-app-sa
+
+      # SECURITY ISSUE: Host namespaces exposed
+      hostNetwork: true
+      hostPID: true
+      hostIPC: true
+
+      # SECURITY ISSUE: No pod-level security context
+      containers:
+        - name: app
+          # SECURITY ISSUE: Using 'latest' tag
+          image: nginx:latest
+          imagePullPolicy: IfNotPresent
+
+          # SECURITY ISSUE: Privileged container
+          securityContext:
+            privileged: true
+            runAsUser: 0  # Running as root
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+            capabilities:
+              add:
+                - SYS_ADMIN  # Dangerous capability
+                - NET_ADMIN
+                - SYS_PTRACE
+
+          # SECURITY ISSUE: No resource limits
+          # resources: {}
+
+          # SECURITY ISSUE: Hardcoded secrets in environment
+          env:
+            - name: DB_PASSWORD
+              value: "plaintext-password"
+            - name: API_KEY
+              value: "hardcoded-api-key-12345"
+
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+            - name: docker-socket
+              mountPath: /var/run/docker.sock
+
+      volumes:
+        # SECURITY ISSUE: Mounting host paths
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
+        # SECURITY ISSUE: Docker socket exposure
+        - name: docker-socket
+          hostPath:
+            path: /var/run/docker.sock
+            type: Socket
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: insecure-service
+  namespace: insecure-app
+spec:
+  # SECURITY ISSUE: NodePort exposure
+  type: NodePort
+  selector:
+    app: insecure-app
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+      nodePort: 30080
+
+---
+# SECURITY ISSUE: No PodDisruptionBudget
+# SECURITY ISSUE: No ResourceQuota
+# SECURITY ISSUE: No LimitRange
